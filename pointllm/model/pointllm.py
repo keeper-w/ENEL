@@ -4,6 +4,7 @@ from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn import CrossEntropyLoss
 from .utils import *
 from pointllm.utils import *
@@ -24,6 +25,21 @@ logger = logging.getLogger(__name__)
 
 class PointLLMConfig(LlamaConfig):
     model_type = "pointllm"
+
+class AlignmentProjector(nn.Module):
+    def __init__(self, input_dim, output_dim):
+        super().__init__()
+        hidden_dim = (input_dim + output_dim) // 2
+        self.projector = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, output_dim),
+        )
+
+    def forward(self, x):
+        return self.projector(x)
 
 class PointLLMLlamaModel(LlamaModel):
     config_class = PointLLMConfig 
@@ -176,6 +192,15 @@ class PointLLMLlamaModel(LlamaModel):
         point_backbone = getattr(self, 'point_backbone', None)
         point_backbone_config = getattr(self, 'point_backbone_config', None)
         point_token_start = []
+        point_token_len = None
+        point_align_targets = None
+        mae_gts = None
+        recon_gts_points = None
+        recon_gts_features = None
+        mask_start = []
+        full_reconstruction_start = []
+        vis_pos_start = []
+        mask_pos_start = []
         xyz = []
         if point_backbone is not None and (input_ids.shape[1] != 1 or self.training) and point_clouds is not None:
             # print('success')
@@ -191,9 +216,6 @@ class PointLLMLlamaModel(LlamaModel):
                 else:
                     point_features_ori, knn_xyz, xyz, position_embed = self.point_backbone(point_clouds)
             
-            mae_gts = None  #patch.feature
-            recon_gts_points = None   # patch
-            recon_gts_features = None  # feature
             bool_masked_pos = None
             point_features_vis = 0
             point_features_mask = 0
@@ -269,15 +291,18 @@ class PointLLMLlamaModel(LlamaModel):
             if (self.mask_dim == self.point_backbone_config['backbone_output_dim']) or (self.config.point_pn_params['mask_ratio'] != 0.6 and self.config.point_pn_params['mask_ratio'] != 0.3):
                 point_features = point_features_ori
 
+            point_token_len = point_features.shape[1] if not isinstance(point_features, list) else point_features[0].shape[1]
+            if self.training and getattr(self.config, "enable_point_align", False):
+                if isinstance(point_features, list):
+                    point_align_targets = torch.stack([point_feature.detach() for point_feature in point_features], dim=0)
+                else:
+                    point_align_targets = point_features.detach()
+
             dummy_point_features = torch.zeros(point_backbone_config['point_token_len'], point_backbone_config['backbone_output_dim'], device=inputs_embeds.device, dtype=inputs_embeds.dtype)
             dummy_point_features = self.point_proj(dummy_point_features)
 
             new_input_embeds = []  
             cur_point_idx = 0
-            mask_start = [] 
-            full_reconstruction_start = []
-            vis_pos_start = []
-            mask_pos_start = []
 
             for cur_input_ids, cur_input_embeds in zip(input_ids, inputs_embeds): # * input_ids: B, L; input_embeds: B, L, C
                 if (cur_input_ids == point_backbone_config['point_patch_token']).sum() == 0:
@@ -292,7 +317,7 @@ class PointLLMLlamaModel(LlamaModel):
                     if (cur_input_ids == point_backbone_config["point_start_token"]).sum() != (cur_input_ids == point_backbone_config["point_end_token"]).sum():
                         raise ValueError("The number of point start tokens and point end tokens should be the same.")
                     point_start_tokens = torch.where(cur_input_ids == point_backbone_config["point_start_token"])[0]
-                    point_token_start.append(point_start_tokens+1+1)
+                    point_token_start.append(point_start_tokens[0] + 1)
     
                     if isinstance(point_features_vis, int):
                         mask_start.append(point_start_tokens+1)  # mae  
@@ -323,6 +348,7 @@ class PointLLMLlamaModel(LlamaModel):
                         raise ValueError("The number of point patch tokens should be the same as the number of point patches.")
                     masked_indices = torch.where(cur_input_ids == point_backbone_config["point_patch_token"])[0]
                     mask_index_start = masked_indices[0]
+                    point_token_start.append(mask_index_start)
                     if (masked_indices != torch.arange(mask_index_start, mask_index_start+num_patches, device=masked_indices.device, dtype=masked_indices.dtype)).any():
                         raise ValueError("The point patch tokens should be consecutive.")
                     if orig_embeds_params is not None:
@@ -333,7 +359,7 @@ class PointLLMLlamaModel(LlamaModel):
                     cur_point_idx += 1
             inputs_embeds = torch.stack(new_input_embeds, dim=0)
 
-        if self.training:
+        if self.training and len(vis_pos_start) > 0:
             is_vis_pos_start_uniform = all(v == vis_pos_start[0] for v in vis_pos_start)
             is_mask_pos_start_uniform = all(m == mask_pos_start[0] for m in mask_pos_start)
 
@@ -359,8 +385,8 @@ class PointLLMLlamaModel(LlamaModel):
                 return_dict=return_dict
             )
 
-        if self.training:   
-            return output,mae_gts,recon_gts_points,recon_gts_features,mask_start,full_reconstruction_star
+        if self.training:
+            return output, mae_gts, recon_gts_points, recon_gts_features, mask_start, full_reconstruction_start, point_token_start, point_token_len, point_align_targets
         else:
             return output
 
@@ -380,6 +406,14 @@ class PointLLMLlamaForCausalLM(LlamaForCausalLM):
         self.mae_fp = config.point_pn_params['mae_fp']
         self.recon_pos = config.point_pn_params['recon_pos']
         self.cd_loss = ChamferDistanceL2().cuda()
+        self.enable_point_align = getattr(config, "enable_point_align", False)
+        self.align_layer = getattr(config, "align_layer", 15)
+        self.align_loss_weight = getattr(config, "align_loss_weight", 0.0)
+        if self.enable_point_align:
+            self.alignment_projector = AlignmentProjector(
+                input_dim=config.hidden_size,
+                output_dim=config.hidden_size,
+            )
 
         # mae 
         if self.mae_fp ==0:
@@ -454,10 +488,11 @@ class PointLLMLlamaForCausalLM(LlamaForCausalLM):
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
+        output_hidden_states = output_hidden_states or self.enable_point_align
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
         if self.training:
-            outputs,mae_gts,recon_gts_points,recon_gts_features,mask_start,full_reconstruction_start  = self.model(  # mae 
+            outputs, mae_gts, recon_gts_points, recon_gts_features, mask_start, full_reconstruction_start, point_token_start, point_token_len, point_align_targets = self.model(  # mae 
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 past_key_values=past_key_values,
@@ -533,6 +568,36 @@ class PointLLMLlamaForCausalLM(LlamaForCausalLM):
                     full_reconstruction_loss = (full_reconstruction_loss.sum()) / (B*G)  
         else:
             full_reconstruction_loss = None
+
+        align_loss = None
+        if self.training and self.enable_point_align and point_align_targets is not None:
+            if outputs.hidden_states is None:
+                raise ValueError("Point alignment requires hidden states. Please keep output_hidden_states enabled.")
+            if len(point_token_start) != point_align_targets.shape[0]:
+                logger.warning(
+                    "Skip point alignment because the number of point-token spans does not match the batch size."
+                )
+                point_align_targets = None
+
+        if self.training and self.enable_point_align and point_align_targets is not None:
+            align_layer = self.align_layer
+            if align_layer < 0:
+                align_layer = len(outputs.hidden_states) + align_layer
+            if align_layer < 0 or align_layer >= len(outputs.hidden_states):
+                raise ValueError(f"align_layer {self.align_layer} is out of range for {len(outputs.hidden_states)} hidden-state tensors.")
+
+            llm_layer_hidden = outputs.hidden_states[align_layer]
+            point_tokens_list = []
+            for i, start in enumerate(point_token_start):
+                start = int(start.item()) if torch.is_tensor(start) else int(start)
+                point_tokens_list.append(llm_layer_hidden[i, start:start + point_token_len, :])
+            llm_point_tokens = torch.stack(point_tokens_list, dim=0)
+            projected_point_tokens = self.alignment_projector(llm_point_tokens)
+            point_align_targets = point_align_targets.to(
+                device=projected_point_tokens.device,
+                dtype=projected_point_tokens.dtype,
+            )
+            align_loss = (1 - F.cosine_similarity(projected_point_tokens, point_align_targets, dim=-1)).mean()
         
         logits = self.lm_head(hidden_states)
 
@@ -549,10 +614,13 @@ class PointLLMLlamaForCausalLM(LlamaForCausalLM):
             # Enable model/pipeline parallelism
             shift_labels = shift_labels.to(shift_logits.device)
             loss_ce = loss_fct(shift_logits, shift_labels)  
-            if mae_loss is not None and full_reconstruction_loss is not None:
-                loss = loss_ce + mae_loss + full_reconstruction_loss  
-            else:
-                loss = loss_ce
+            loss = loss_ce
+            if mae_loss is not None:
+                loss = loss + mae_loss
+            if full_reconstruction_loss is not None:
+                loss = loss + full_reconstruction_loss
+            if align_loss is not None:
+                loss = loss + self.align_loss_weight * align_loss
 
         if not return_dict:
             output = (logits,) + outputs[1:]

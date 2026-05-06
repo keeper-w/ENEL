@@ -148,7 +148,7 @@ class PointLLMTrainer(Trainer):
                 _state_dict = model_to_save.state_dict()
 
             weight_to_save = {}
-            keys_to_match = ['point_proj', 'embed_tokens', 'embed_in']
+            keys_to_match = ['point_proj', 'alignment_projector', 'embed_tokens', 'embed_in']
             for k, v in _state_dict.items():
                 if any(key_match in k for key_match in keys_to_match):
                     weight_to_save[k] = v

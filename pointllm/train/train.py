@@ -57,6 +57,9 @@ class ModelArguments:
     recon_feature: int = field(default=0)
     pos_embed_mae: int = field(default=0)
     pos_embed_dim: int = field(default=128)
+    enable_point_align: bool = field(default=False)
+    align_layer: int = field(default=15)
+    align_loss_weight: float = field(default=0.0)
 
 @dataclass
 class DataArguments:
@@ -141,6 +144,10 @@ def train():
                 model_args.model_name_or_path,
                 cache_dir=training_args.cache_dir,
             )
+        config.point_pn_params = point_pn_params
+        config.enable_point_align = model_args.enable_point_align
+        config.align_layer = model_args.align_layer
+        config.align_loss_weight = model_args.align_loss_weight
         
         model = PointLLMLlamaForCausalLM._from_config(config)
     else:
@@ -150,6 +157,9 @@ def train():
         )
         # 将 point_pn_params 添加到配置中
         config.point_pn_params = point_pn_params
+        config.enable_point_align = model_args.enable_point_align
+        config.align_layer = model_args.align_layer
+        config.align_loss_weight = model_args.align_loss_weight
         
         model = PointLLMLlamaForCausalLM.from_pretrained(
             model_args.model_name_or_path,
@@ -181,6 +191,8 @@ def train():
             model.recon_predict_head.requires_grad_(True)
         if model_args.pos_embed_mae != 0:
             model.get_model().decoder_pos_embed.requires_grad_(True)
+        if model_args.enable_point_align:
+            model.alignment_projector.requires_grad_(True)
     else:
         model.get_model().fix_llm = False
         logger.warning("LLM is trainable. Fix_llm flag is set to False")
